@@ -1,0 +1,3 @@
+# Originals that are damaged on RFS, left out by make-list (checked 2026-12-01):
+Lizard/2024_02_27/AM1/Cait/Left/GX030170.MP4      # recording never finalised: no index (moov), 5.1 GB of video data
+Maldives/2024_02_22/AM1/James/Left/GX030754.MP4   # incomplete copy: 1.8 GB of a 7.1 GB file
