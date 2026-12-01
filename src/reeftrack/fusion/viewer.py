@@ -1,7 +1,8 @@
 """3D outputs for humans: a self-contained HTML viewer and a combined PLY.
 
 * fusion/scene.html  open in any browser (works offline, shareable): reef points in true
-                     colour, fish path coloured by time, camera (diver) path in grey.
+                     colour, fish path as a line coloured by time (colour-blind-safe blue ->
+                     yellow), camera (diver) path in grey.
 * fusion/scene.ply   reef + fish path as bright points, for MeshLab / CloudCompare.
 """
 
@@ -14,6 +15,27 @@ import numpy as np
 from reeftrack.recon.geometry import camera_center
 
 MAX_HTML_POINTS = 150_000
+
+# Fish path colour over time: light blue -> pale blue -> yellow. Blue-yellow is the contrast that
+# survives red-green colour blindness, and lightness rises steadily under normal vision and simulated
+# deuteranopia, protanopia and tritanopia, so the time order reads for colour-blind viewers too.
+# (Plasma, the previous scale, went near-black at the start and its orange/pink matched the reef
+# for deuteranopes.) Together with REEF_DIM the line stands out from every reef we have (OKLab
+# dE >= 24 for 90% of reef points; 17 under tritanopia), and by dE >= 44 from the background.
+TIME_COLOURS = [[0.0, "#4a85ff"], [0.25, "#7fa8ff"], [0.5, "#b9cbff"], [0.75, "#f5df7a"], [1.0, "#fff36b"]]
+REEF_DIM = 0.5  # with a fish path: reef colours pulled halfway to the background, so the path pops
+BACKGROUND = (8, 30, 40)
+
+
+def _with_breaks(rows, values):
+    """x, y, z and per-vertex values with None between rows that aren't consecutive frames of one
+    segment, so a line drawn through them never bridges a gap in the tracking."""
+    x, y, z, v = [], [], [], []
+    for i, r in enumerate(rows):
+        if i and (r["proxy_frame"] != rows[i - 1]["proxy_frame"] + 1 or r["segment_id"] != rows[i - 1]["segment_id"]):
+            x.append(None), y.append(None), z.append(None), v.append(v[-1])  # value: plotly needs one
+        x.append(r["x"]), y.append(r["y"]), z.append(r["z"]), v.append(values[i])
+    return x, y, z, v
 
 
 def _load_reef(run):
@@ -33,30 +55,36 @@ def write_scene(run, rows: list[dict], html_path=None, write_ply: bool = True) -
     fmap = run.frame_map()
 
     sel = np.random.default_rng(0).choice(len(P), min(len(P), MAX_HTML_POINTS), replace=False)
-    rgb = [f"rgb({r},{g},{b})" for r, g, b in (C[sel] * 255).astype(int)]
+    shown = C[sel] * 255
+    if rows:  # context only: dim the reef so the fish path stands out (true colours stay in the PLY)
+        bg = np.array(BACKGROUND, float)
+        shown = bg + REEF_DIM * (shown - bg)
+    rgb = [f"rgb({r},{g},{b})" for r, g, b in shown.astype(int)]
     traces = [
         go.Scatter3d(x=P[sel, 0], y=P[sel, 1], z=P[sel, 2], mode="markers", name="reef",
                      marker=dict(size=1.5, color=rgb), hoverinfo="skip"),
         go.Scatter3d(x=centres[:, 0], y=centres[:, 1], z=centres[:, 2], mode="lines", name="camera (diver)",
                      line=dict(color="grey", width=3)),
     ]
+    rows = sorted(rows, key=lambda r: r["proxy_frame"])
     tracked = [r for r in rows if r["kind"] != "gap_interp"]
     if tracked:
         T = np.array([[r["x"], r["y"], r["z"]] for r in tracked])
         t = fmap.time_s(np.array([r["proxy_frame"] for r in tracked]))
+        x, y, z, c = _with_breaks(tracked, t.tolist())
+        text = _with_breaks(tracked, [f"{tt:.1f} s | frame {fmap.to_source(r['proxy_frame'])} | seg {r['segment_id']} | "
+                                      f"{r['kind']}" for tt, r in zip(t, tracked)])[3]
         traces.append(go.Scatter3d(
-            x=T[:, 0], y=T[:, 1], z=T[:, 2], mode="lines+markers", name="fish",
-            marker=dict(size=2.5, color=t, colorscale="Plasma", colorbar=dict(title="time (s)")),
-            line=dict(color="rgba(255,60,60,0.5)", width=2),
-            text=[f"frame {fmap.to_source(r['proxy_frame'])} | seg {r['segment_id']} | {r['kind']}" for r in tracked],
-            hoverinfo="text"))
+            x=x, y=y, z=z, mode="lines", name="fish", text=text, hoverinfo="text",
+            line=dict(color=c, colorscale=TIME_COLOURS, cmin=float(t.min()), cmax=float(t.max()), width=10,
+                      colorbar=dict(title="video time (s)", thickness=14))))
     gaps = [r for r in rows if r["kind"] == "gap_interp"]
-    if gaps:
-        G = np.array([[r["x"], r["y"], r["z"]] for r in gaps])
-        traces.append(go.Scatter3d(x=G[:, 0], y=G[:, 1], z=G[:, 2], mode="markers", name="fish (gap interp.)",
-                                   marker=dict(size=2, color="white", symbol="circle-open")))
+    if gaps:  # short gaps filled by interpolation: thin dashed line, so they read as guessed
+        x, y, z, _ = _with_breaks(gaps, [0] * len(gaps))
+        traces.append(go.Scatter3d(x=x, y=y, z=z, mode="lines", name="fish (gap, interpolated)", hoverinfo="skip",
+                                   line=dict(color="rgba(255,255,255,0.75)", width=3, dash="dash")))
     fig = go.Figure(traces)
-    fig.update_layout(scene=dict(aspectmode="data", bgcolor="rgb(8,30,40)", xaxis_title="x", yaxis_title="y",
+    fig.update_layout(scene=dict(aspectmode="data", bgcolor="rgb({},{},{})".format(*BACKGROUND), xaxis_title="x", yaxis_title="y",
                                  zaxis_title="z (up)"),
                       paper_bgcolor="rgb(8,30,40)", font_color="white", margin=dict(l=0, r=0, t=30, b=0),
                       title=f"{run.root.name}: reef" + (" + focal fish trajectory" if rows else ""))
@@ -76,6 +104,32 @@ def write_scene(run, rows: list[dict], html_path=None, write_ply: bool = True) -
     o3d.io.write_point_cloud(str(run.fusion_dir / "scene.ply"), pcd)
 
 
+def rebuild_scene(run) -> None:
+    """Re-draw fusion/scene.html (and scene.ply) from the saved trajectory.csv: no fusion re-run."""
+    import csv
+
+    traj = run.fusion_dir / "trajectory.csv"
+    if not traj.exists():
+        raise SystemExit(f"no {traj.relative_to(run.root)} yet (run `reeftrack fuse` first)")
+    with open(traj) as fh:
+        rows = [{"proxy_frame": int(r["proxy_frame"]), "segment_id": int(r["segment_id"]), "kind": r["kind"],
+                 "x": float(r["x"]), "y": float(r["y"]), "z": float(r["z"])} for r in csv.DictReader(fh)]
+    write_scene(run, rows)
+
+
+def _open_in_browser(html) -> None:
+    """Open a page in the default browser, in front. Python's webbrowser on macOS can hand the page to
+    a browser window in the background (looks like nothing happened), so use macOS `open` there."""
+    import subprocess
+    import sys
+
+    print(f"opening {html.resolve()}")
+    if sys.platform == "darwin" and subprocess.run(["open", str(html.resolve())]).returncode == 0:
+        return
+    if not webbrowser.open(html.resolve().as_uri()):
+        print("could not open a browser: open the file above yourself")
+
+
 def open_scene(run, native: bool = False) -> None:
     if not native:
         html = run.fusion_dir / "scene.html"
@@ -85,7 +139,7 @@ def open_scene(run, native: bool = False) -> None:
             other = [d.name for d in sorted(run.root.glob("recon*")) if (d / "reef.html").exists()]
             raise SystemExit(f"nothing to show in {run.recon_dir.name}/ yet"
                              + (f"; try --recon {other[0]}" if other else " (run `reeftrack reconstruct` first)"))
-        webbrowser.open(html.resolve().as_uri())
+        _open_in_browser(html)
         return
     import csv
 
