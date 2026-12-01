@@ -116,3 +116,17 @@ def test_export_writes_frames_and_metadata(lib, tmp_path):
     s.n_per_fish = 5
     meta = export(tracker, out, s, lib, overwrite=True, detect=fake_detect, log=lambda m: None)
     assert calls == [] and len(list(csv.DictReader(meta.open()))) == 5
+
+
+def test_clear_runs_lists_every_stretch_longest_first_across_chapters():
+    import numpy as np
+
+    from reeftrack.reid.intervals import Segment, clear_runs
+
+    a = np.array([0, 0, 1, 0, 0, 0, 0, 1, 0, 0], bool)   # runs: 0-1 (2), 3-6 (4), 8-9 (2, continues)
+    b = np.array([0, 0, 0, 1, 1, 0], bool)              # 0-2 continues chapter a's last run, 5-5 (1)
+    runs = clear_runs([("A", a), ("B", b)])
+    assert runs[0] == [Segment("A", 8, 9), Segment("B", 0, 2)]  # 5 frames across the chapter boundary
+    assert runs[1] == [Segment("A", 3, 6)]
+    assert runs[2] == [Segment("A", 0, 1)]
+    assert runs[3] == [Segment("B", 5, 5)]

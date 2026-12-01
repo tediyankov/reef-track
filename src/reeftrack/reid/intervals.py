@@ -37,11 +37,11 @@ def occlusion_mask(n_frames: int, events: Iterable[tuple[str, int, int]],
     return mask
 
 
-def longest_clear_run(masks: Sequence[tuple[str, np.ndarray]]) -> list[Segment]:
-    """Longest run of un-occluded frames across consecutive chapters, as one segment per video.
+def clear_runs(masks: Sequence[tuple[str, np.ndarray]]) -> list[list[Segment]]:
+    """Every run of un-occluded frames across consecutive chapters, longest first (ties: earliest).
 
     `masks` are (video_id, occlusion mask) in recording order; they are treated as one
-    continuous recording. Ties go to the earliest run. Empty list if every frame is occluded.
+    continuous recording. Each run is one segment per video it spans.
     """
     if not masks:
         return []
@@ -49,17 +49,27 @@ def longest_clear_run(masks: Sequence[tuple[str, np.ndarray]]) -> list[Segment]:
     clear = np.r_[False, ~occ, False].astype(np.int8)
     edges = np.flatnonzero(np.diff(clear))
     starts, ends = edges[0::2], edges[1::2]  # run = [start, end)
-    if len(starts) == 0:
-        return []
-    k = int(np.argmax(ends - starts))
-    a, b = int(starts[k]), int(ends[k])
-    out, offset = [], 0
-    for video, m in masks:
-        lo, hi = max(a, offset), min(b, offset + len(m))
-        if lo < hi:
-            out.append(Segment(video, lo - offset, hi - offset - 1))
-        offset += len(m)
-    return out
+    runs = []
+    for k in np.argsort(-(ends - starts), kind="stable"):
+        a, b = int(starts[k]), int(ends[k])
+        out, offset = [], 0
+        for video, m in masks:
+            lo, hi = max(a, offset), min(b, offset + len(m))
+            if lo < hi:
+                out.append(Segment(video, lo - offset, hi - offset - 1))
+            offset += len(m)
+        runs.append(out)
+    return runs
+
+
+def longest_clear_run(masks: Sequence[tuple[str, np.ndarray]]) -> list[Segment]:
+    """Longest run of un-occluded frames across consecutive chapters, as one segment per video.
+
+    `masks` are (video_id, occlusion mask) in recording order; they are treated as one
+    continuous recording. Ties go to the earliest run. Empty list if every frame is occluded.
+    """
+    runs = clear_runs(masks)
+    return runs[0] if runs else []
 
 
 def consecutive_chapters(videos: Sequence[str]) -> list[list[str]]:
