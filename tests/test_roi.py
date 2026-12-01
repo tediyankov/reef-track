@@ -103,6 +103,10 @@ def test_gui_zoom_view(tmp_path, occlusion_video, monkeypatch):
     monkeypatch.setattr(session_mod, "load_backend", lambda tc, device: FakeBackend(tol=60))
     qapp = QApplication.instance() or QApplication([])
     win = gui_app.MainWindow()
+    from PySide6.QtCore import QSettings
+
+    win.settings = QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)  # not the real user settings
+    win.settings.setValue("tracker_mode", "sam")  # SAM masks (box tracking: tests/test_gui.py)
     win.open_run(run.root)
     win.worker.wait(5000)
     qapp.processEvents()

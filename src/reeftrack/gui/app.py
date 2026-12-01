@@ -258,14 +258,26 @@ class MainWindow(QMainWindow):
         self.track_status.setStyleSheet("color:#9fb3bd")
         act = QGroupBox("Tracking")
         av = QVBoxLayout(act)
+        self.mode_box = QComboBox()  # which tracker the next click uses
+        self.mode_box.addItem("Boxes: RT-DETR fish detector (fast)", "box")
+        self.mode_box.addItem("Masks: SAM (slow, only if you need the outline)", "sam")
+        self.mode_box.setToolTip("Boxes: the triggerfish detector draws a box around the fish on every frame; the track "
+                                 "is the box centre. Several times faster than SAM. Masks: SAM traces the fish's outline "
+                                 "(slow). Each segment keeps the tracker that made it; you can mix them in one video.")
+        self.mode_box.currentIndexChanged.connect(lambda _: self._on_mode_changed())
+        mrow = QHBoxLayout()
+        mrow.addWidget(QLabel("Tracker"))
+        mrow.addWidget(self.mode_box, 1)
+        av.addLayout(mrow)
         row = QHBoxLayout()
         row.addWidget(self.btn_track, 2)
         row.addWidget(self.btn_cancel, 1)
         av.addLayout(row)
-        self.btn_edit = QPushButton("Edit mask by hand  V")
+        self.btn_edit = QPushButton("Edit box by hand  V")
         self.btn_edit.setCheckable(True)
-        self.btn_edit.setToolTip("Turn this frame's mask (or the white preview) into points you can drag; Enter re-tracks "
-                                 "from your mask. With no mask, click around the fish to draw one.")
+        self.btn_edit.setToolTip("Boxes: drag the box's corners / edges (or inside it to move it); with no box, drag one "
+                                 "around the fish. Masks: drag the outline's points; with no mask, click around the fish. "
+                                 "Enter re-tracks from your box / mask.")
         self.btn_edit.clicked.connect(lambda _=False: self.toggle_edit())
         av.addWidget(self.btn_edit)
         av.addWidget(self.btn_stop)
@@ -479,7 +491,12 @@ class MainWindow(QMainWindow):
         editing = self.edit is not None
         self.btn_track.setEnabled(loaded and not busy and (self.pending is not None or (editing and len(self.edit["poly"]) >= 3)))
         self.btn_cancel.setEnabled((self.pending is not None or editing) and not busy)
-        self.btn_track.setText("Track from my mask  ⏎" if editing else "Track  ⏎")
+        what = "box" if self._box_mode() else "mask"
+        self.btn_track.setText(f"Track from my {what}  ⏎" if editing else "Track  ⏎")
+        self.btn_edit.setText(f"Edit {what} by hand  V")
+        self.mode_box.setEnabled(not busy and not editing and not self.behaviour_only)
+        self.fast.setVisible(not self._box_mode())
+        self.enhance_sam.setVisible(not self.behaviour_only and not self._box_mode())
         self.btn_edit.setEnabled(loaded and not busy and not self.behaviour_only)
         self.btn_edit.setChecked(editing)
         self.btn_stop.setVisible(busy)
@@ -560,6 +577,11 @@ class MainWindow(QMainWindow):
             if saved is not None:  # keep the saved masks, with this session's config/device noted
                 saved.meta.update(self.session.tracklet.meta)
                 self.session.tracklet = saved
+            mode = str(self.settings.value("tracker_mode", "") or self.cfg.tracking.mode)  # this computer's last choice
+            self.mode_box.blockSignals(True)
+            self.mode_box.setCurrentIndex(max(0, self.mode_box.findData(mode)))
+            self.mode_box.blockSignals(False)
+            self.session.mode = self.mode_box.currentData()
             fast = self.settings.value("fast_tracking", None)  # this computer's last choice, else the config
             self.fast.setChecked(self.cfg.tracking.frame_step > 1 if fast is None else str(fast).lower() == "true")
             self._on_fast_toggled(self.fast.isChecked(), remember=False)
@@ -578,14 +600,14 @@ class MainWindow(QMainWindow):
         self.rotation = int(meta.get("view", {}).get("rotation", 0)) % 360
         if self.run.is_library:
             src = "original video (slower)" if self.run.video_is_raw else "compressed copy"
-            track = "" if self.behaviour_only else f"<br>masks: {self.run.tracking_dir.name}/ · tracker: {self.cfg.tracking.backend}"
+            track = "" if self.behaviour_only else f"<br>tracks: {self.run.tracking_dir.name}/ · tracker: {self._tracker_label()}"
             self.info.setText(f"<b>{meta['source']['rel']}</b><br>{self.n} frames @ {self.fmap.proxy_fps:.2f} fps · "
                               f"playing the {src}<br>saving to: {self.run.root}{track}")
             self.setWindowTitle(f"reef-track — {meta['source']['rel']}")
         else:
             self.info.setText(f"<b>{self.run.root.name}</b><br>{Path(meta['source']['path']).name} · source frames "
                               f"{meta['frames']['source_start']}–{meta['frames']['source_end']}<br>{self.n} frames @ "
-                              f"{self.fmap.proxy_fps:.2f} fps · tracker: {self.cfg.tracking.backend}")
+                              f"{self.fmap.proxy_fps:.2f} fps · tracker: {self._tracker_label()}")
             self.setWindowTitle(f"reef-track — {self.run.root.name}")
         self._set_enabled(True)
         self.refresh_tracklet()
@@ -601,11 +623,35 @@ class MainWindow(QMainWindow):
         else:
             self._warmup()
 
+    def _box_mode(self) -> bool:
+        return self.mode_box.currentData() == "box"
+
+    def _tracker_label(self) -> str:
+        return "RT-DETR boxes" if self._box_mode() else self.cfg.tracking.backend if self.cfg else "SAM"
+
+    def _on_mode_changed(self, remember: bool = True) -> None:
+        """Tracker picker: boxes (RT-DETR) or masks (SAM), for the next click; remembered on this computer."""
+        mode = self.mode_box.currentData()
+        if remember:
+            self.settings.setValue("tracker_mode", mode)
+        if self.session is None:
+            self._set_enabled(False)
+            return
+        self.session.mode = mode
+        self.pending = None
+        self.edit = None
+        self._set_enabled(True)
+        if self.info.text().count("tracker:"):
+            self.info.setText(self.info.text().rsplit("tracker:", 1)[0] + f"tracker: {self._tracker_label()}")
+        if not self.behaviour_only:
+            self._warmup()
+        self.render()
+
     def _warmup(self) -> None:
-        """Load the SAM weights in the background so the first click is snappy."""
+        """Load the tracker's weights in the background so the first click is snappy."""
         sess = self.session
         self.warming = True
-        self.statusBar().showMessage(f"Loading the {self.cfg.tracking.backend} tracker… {self._loading_note()}")
+        self.statusBar().showMessage(f"Loading the {self._tracker_label()} tracker… {self._loading_note()}")
         self.progress.setVisible(True)
         self.progress.setRange(0, 0)  # busy indicator: a download gives no progress here
 
@@ -614,6 +660,9 @@ class MainWindow(QMainWindow):
 
         def ok(name):
             self.progress.setVisible(False)
+            if name == "rtdetr":
+                self.statusBar().showMessage("Tracker ready: RT-DETR boxes. Click the fish to start.")
+                return
             note = "" if name == self.cfg.tracking.backend else f"  (fell back from {self.cfg.tracking.backend}: no access)"
             self.statusBar().showMessage(f"Tracker ready: {name}{note}. Click the fish to start.")
             self.info.setText(self.info.text().rsplit("tracker:", 1)[0] + f"tracker: {name}")
@@ -624,6 +673,12 @@ class MainWindow(QMainWindow):
     def _loading_note(self) -> str:
         """Tell people when the model has to be downloaded first (minutes), not just loaded (seconds)."""
         tc = self.cfg.tracking
+        if self._box_mode():
+            from reeftrack.tracking.detector import WEIGHTS_NAME, _home
+
+            if (_home() / "models" / WEIGHTS_NAME).exists():
+                return "(a few seconds)"
+            return "First time on this computer: copying the detector (66 MB) from RFS."
         try:
             from huggingface_hub import try_to_load_from_cache
 
@@ -722,7 +777,9 @@ class MainWindow(QMainWindow):
             if ob is not None:
                 m = tr.mask(self.cur)
                 if m is not None:
-                    frame = draw_mask(frame, view_mask(m), segment_colour(ob.segment_id), a, outline=3)
+                    is_box = getattr(tr.segment(ob.segment_id), "tracker", None) == "rtdetr"
+                    frame = draw_mask(frame, view_mask(m), segment_colour(ob.segment_id), a * (0.3 if is_box else 1),
+                                      outline=3)
             if self.pending and self.pending[0] == self.cur:
                 frame = draw_mask(frame, view_mask(self.pending[2]), PREVIEW, a * 0.6, outline=3, dashed=True)
                 frame = draw_marker(frame.copy(), view_xy(self.pending[1]), PREVIEW)
@@ -751,7 +808,8 @@ class MainWindow(QMainWindow):
         if self.loop_marks[0] is not None and self.tabs.currentWidget() is self.lpanel:
             frame = draw_pip(frame, rotate(self.reader[self.loop_marks[0]], self.rotation), f"loop start - frame {self.loop_marks[0]}")
         self.view.set_frame(frame)
-        self.view.set_polygon([self._to_display(*v) for v in self.edit["poly"]] if editing_here else None)
+        self.view.set_polygon([self._to_display(*v) for v in self.edit["poly"]] if editing_here else None,
+                              box=bool(editing_here and self.edit.get("box")))
         self._update_active_label()
         t = self.fmap.time_s(self.cur)
         self.time_label.setText(f"source frame {self.fmap.to_source(self.cur)}  ·  {int(t // 60):02d}:{t % 60:05.2f}")
@@ -784,6 +842,10 @@ class MainWindow(QMainWindow):
                         "(then pick the behaviour and add a comment).")
             else:
                 text = f"Range {min(s, e)}–{max(s, e)} marked. Press <b>B</b> to assign a behaviour."
+        elif self.edit is not None and self.edit.get("box"):
+            text = ("<b>Editing the box.</b> " + ("Drag its corners or edges onto the fish, or drag inside it to move it"
+                    if self.edit["poly"] else "Drag a box around the fish") + ". <b>Enter</b>: track from this box "
+                    "(forwards and back). <b>Esc</b>: cancel.")
         elif self.edit is not None:
             text = ("<b>Editing the mask.</b> Drag the points onto the fish's outline; click near an edge to add a point, "
                     "right-click a point to delete it" + (" (click around the fish to draw one)" if len(self.edit["poly"]) < 3 else "")
@@ -796,7 +858,8 @@ class MainWindow(QMainWindow):
         elif not tr.segments:
             text = "Find a frame where the focal fish is clearly visible and <b>left-click it</b>."
         elif self.cur in tr.obs:
-            text = (f"Tracked · segment {tr.obs[self.cur].segment_id}. If the mask is wrong here, click the fish to "
+            text = (f"Tracked · segment {tr.obs[self.cur].segment_id}. If the {'box' if self._box_mode() else 'mask'} "
+                    "is wrong here, press <b>V</b> to fix it by hand, or click the fish to "
                     "<b>correct</b> from this frame, or press <b>X</b> to cut the segment from here on "
                     "(<b>Shift+X</b>: up to here).")
         else:
@@ -804,7 +867,7 @@ class MainWindow(QMainWindow):
                     "also runs backwards to close the gap.")
         if self.zoom_on:
             text += "<br><span style='color:#00e5ff'>Zoomed: the view follows the fish" + (
-                "; SAM only sees this window" if not self.behaviour_only else "") + ". <b>Z</b>/<b>Esc</b>: full view.</span>"
+                "; SAM only sees this window" if not self.behaviour_only and not self._box_mode() else "") + ". <b>Z</b>/<b>Esc</b>: full view.</span>"
         elif self.reader is not None and self.zoom is None:
             text += "<br><span style='color:#9fb3bd'>Small fish? Drag a box around it to zoom in.</span>"
         self.hint.setText(text)
@@ -864,8 +927,15 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ zoom view
     def _on_box(self, x0: float, y0: float, x1: float, y1: float) -> None:
-        """A box dragged on the view: zoom into it (from the full view, or further in when zoomed)."""
+        """A box dragged on the view: zoom into it (from the full view, or further in when zoomed).
+        While editing a box with none drawn yet, it is the fish's box instead."""
         if not self.reader:
+            return
+        if self.edit is not None and self.edit.get("box") and self.cur == self.edit["frame"]:
+            (ax, ay), (bx, by) = self._to_video(x0, y0), self._to_video(x1, y1)
+            self.edit["poly"] = _box_corners(min(ax, bx), min(ay, by), max(ax, bx), max(ay, by))
+            self._set_enabled(True)
+            self.render()
             return
         (ax, ay), (bx, by) = self._to_video(x0, y0), self._to_video(x1, y1)
         vw, vh = max(1, self.view.width()), max(1, self.view.height())
@@ -879,7 +949,8 @@ class MainWindow(QMainWindow):
             self._set_enabled(True)
         self._sync_zoom_button()
         self.statusBar().showMessage(f"Zoomed on a {rect[2]}x{rect[3]} px window that follows the fish. "
-                                     "Z or Esc: back to the full view. Clicks now segment inside this window only.")
+                                     "Z or Esc: back to the full view." + ("" if self._box_mode() else
+                                     " Clicks now segment inside this window only."))
         self.render()
 
     def toggle_zoom(self) -> None:
@@ -954,9 +1025,17 @@ class MainWindow(QMainWindow):
         else:
             mask = self.session.tracklet.mask(f)
         self.pending = None
-        self.edit = {"frame": f, "poly": mask_to_polygon(mask)}
-        self.statusBar().showMessage(f"Editing the mask on frame {f}: {len(self.edit['poly'])} points." if self.edit["poly"]
-                                     else f"No mask on frame {f}: click around the fish to draw its outline.")
+        if self._box_mode():  # the box around this frame's box / mask, or none yet (drag one)
+            from reeftrack.tracking.detector import mask_box
+
+            b = mask_box(mask) if mask is not None else None
+            self.edit = {"frame": f, "poly": _box_corners(*b) if b is not None else [], "box": True}
+            self.statusBar().showMessage(f"Editing the box on frame {f}." if b is not None
+                                         else f"No box on frame {f}: drag a box around the fish.")
+        else:
+            self.edit = {"frame": f, "poly": mask_to_polygon(mask)}
+            self.statusBar().showMessage(f"Editing the mask on frame {f}: {len(self.edit['poly'])} points."
+                                         if self.edit["poly"] else f"No mask on frame {f}: click around the fish to draw its outline.")
         self._set_enabled(True)
         self.render()
 
@@ -968,6 +1047,9 @@ class MainWindow(QMainWindow):
     def _on_polygon_edited(self, pts) -> None:
         if self.edit is not None:
             self.edit["poly"] = [list(self._to_video(x, y)) for x, y in pts]
+            if self.edit.get("box") and self.edit["poly"]:  # keep it an axis-aligned box in video pixels
+                xs, ys = [q[0] for q in self.edit["poly"]], [q[1] for q in self.edit["poly"]]
+                self.edit["poly"] = _box_corners(min(xs), min(ys), max(xs), max(ys))
             self._set_enabled(True)
             self._update_hint()
 
@@ -1000,6 +1082,10 @@ class MainWindow(QMainWindow):
         if self.behaviour_only:
             self.statusBar().showMessage("Mask tracking is disabled in behaviour-only mode.")
             return
+        if self.edit is not None and self.edit.get("box"):  # box editing: handles and drags only
+            if not self.edit["poly"]:
+                self.statusBar().showMessage("Drag a box around the fish (press, move, release).")
+            return
         if self.edit is not None:  # editing: a click adds a point (right-clicks on points are handled by the view)
             if button == Qt.MouseButton.LeftButton and self.cur == self.edit["frame"]:
                 self.edit["poly"], _ = insert_vertex(self.edit["poly"], (x, y))
@@ -1012,16 +1098,21 @@ class MainWindow(QMainWindow):
         if self.play_timer.isActive():
             self.toggle_play()
         f, sess, roi, enh = self.cur, self.session, self._shown_rect, self._sam_enhance()
-        where = " inside the zoom window" if roi else ""
-        self.statusBar().showMessage(f"Segmenting click at ({x:.0f}, {y:.0f}) on frame {f}{where}…")
+        boxes = self._box_mode()
+        where = " inside the zoom window" if roi and not boxes else ""
+        self.statusBar().showMessage(f"{'Detecting the fish' if boxes else 'Segmenting'} at ({x:.0f}, {y:.0f}) on "
+                                     f"frame {f}{where}…")
 
         def done(mask):
             if not mask.any():
-                self.statusBar().showMessage("Nothing segmented there – click closer to the fish's centre.")
+                self.statusBar().showMessage(
+                    "No fish detected there. Click on the fish itself, or press V and drag a box around it by hand."
+                    if boxes else "Nothing segmented there – click closer to the fish's centre.")
                 return
             self.pending = (f, (x, y), mask, roi, enh)
             self._set_enabled(True)
-            self.statusBar().showMessage(f"Preview: {int(mask.sum())} px. Enter to track.")
+            self.statusBar().showMessage("Preview box shown. Enter to track, V to adjust it first." if boxes
+                                         else f"Preview: {int(mask.sum())} px. Enter to track.")
             self.render()
 
         self._start_worker(lambda emit, stop: sess.preview(f, (x, y), roi, enh), done=done)
@@ -1737,3 +1828,8 @@ def main(run_dir: Path | None = None, config: Path | None = None, behaviour_only
 
 if __name__ == "__main__":
     main(Path(sys.argv[1]) if len(sys.argv) > 1 else None)
+
+
+def _box_corners(x0: float, y0: float, x1: float, y1: float) -> list[list[float]]:
+    """A box (video pixels) as the 4-corner outline the editor and `add_mask` use."""
+    return [[float(x0), float(y0)], [float(x1), float(y0)], [float(x1), float(y1)], [float(x0), float(y1)]]

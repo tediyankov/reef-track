@@ -12,7 +12,20 @@ video:
   gop: 15                       # short keyframe interval -> fast, exact scrubbing in the GUI
 
 tracking:
-  backend: sam3                 # sam3 (gated; request access on HF) | sam2 (open)
+  mode: box                     # box: RT-DETR triggerfish detector, boxes (fast, default) | sam: SAM masks (slow)
+                                # GUI: "Tracker" picker (remembered per computer)
+  detector:                     # --- box mode ---
+    weights: null               # null = automatic: ~/.reeftrack/models/, repo models/, or <library>/models on RFS
+                                # (Triggerfish Navigation/fish_in_the_wild/models/RTDETR_aq_and_wild.pt)
+    conf: 0.25                  # detections below this are ignored while tracking
+    click_conf: 0.05            # a click may pick a weaker detection (you confirmed it is the fish)
+    imgsz: 1024                 # detector input size
+    min_iou: 0.1                # match = overlaps the predicted box at least this much (or is close by)
+    ambiguity: 0.8              # another fish scoring >= 80% of the best match -> stop, so you re-click
+    weak_conf: 0.01             # a weak detection still counts if it is right where the fish is heading
+    weak_iou: 0.5               # (overlaps the predicted box this much): the detector doubts head-on fish
+    patience: 8                 # missed frames in a row (interpolated afterwards) before a box segment stops
+  backend: sam3                 # sam3 (gated; request access on HF) | sam2 (open)   --- sam mode ---
   model_ids:
     sam3: facebook/sam3
     sam2: facebook/sam2.1-hiera-small

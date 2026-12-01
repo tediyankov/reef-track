@@ -35,7 +35,23 @@ class VideoConfig(_Strict):
     gop: int = 15
 
 
+class DetectorConfig(_Strict):
+    """Box tracking with the RT-DETR triggerfish detector (see reeftrack.tracking.detector)."""
+
+    weights: str | None = None  # None: found automatically (local copy, repo models/, or RFS <library>/models)
+    conf: float = 0.25          # detections below this confidence are ignored while tracking
+    click_conf: float = 0.05    # ...but a click may pick a weaker one (you have confirmed it is the fish)
+    imgsz: int = 1024           # detector input size (it was trained at 1024)
+    min_iou: float = 0.1        # a detection must overlap the predicted box this much (else: centre-distance rule)
+    ambiguity: float = 0.8      # stop if a different fish scores >= this fraction of the best match
+    weak_conf: float = 0.01     # a less confident box still counts if it sits right where the fish is heading
+    weak_iou: float = 0.5       # ...i.e. overlaps the predicted box at least this much (fish turning head-on)
+    patience: int = 8           # missed frames in a row (filled in afterwards) before a box segment stops
+
+
 class TrackingConfig(_Strict):
+    mode: Literal["box", "sam"] = "box"  # box: RT-DETR boxes (fast, default) | sam: SAM masks (slow)
+    detector: DetectorConfig = Field(default_factory=DetectorConfig)
     backend: Literal["sam3", "sam2"] = "sam3"
     model_ids: dict[str, str] = Field(
         default_factory=lambda: {"sam3": "facebook/sam3", "sam2": "facebook/sam2.1-hiera-small"}

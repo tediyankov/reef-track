@@ -49,6 +49,7 @@ class Segment:
     roi: list[int] | None = None  # (w, h) of the window SAM saw, if tracked from the zoom view
     enhance: str | None = None  # image enhancement SAM saw (reeftrack.enhance), if any
     prompt_polygon: list[list[float]] | None = None  # hand-corrected mask outline used as SAM's prompt
+    tracker: str | None = None  # what made it: "rtdetr" (boxes) | "sam3" / "sam2" (masks); None = older SAM
 
     def __len__(self) -> int:
         return self.end - self.start + 1

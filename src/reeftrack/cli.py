@@ -88,7 +88,7 @@ def check_install(
 
     mods = ["numpy", "cv2", "PySide6.QtWidgets", "yaml", "pydantic"]
     if tracking:
-        mods += ["torch", "torchvision", "transformers", "huggingface_hub"]
+        mods += ["torch", "torchvision", "transformers", "huggingface_hub", "ultralytics"]
     missing = []
     for m in mods:
         try:
@@ -103,15 +103,22 @@ def check_install(
 
 @app.command("fetch-models")
 def fetch_models(config: ConfigOpt = None) -> None:
-    """Download the tracking model(s) now, so the first click in the GUI isn't a multi-minute wait.
+    """Get the tracking models now, so the first click in the GUI isn't a long wait.
 
-    Gets the configured tracker (SAM 3 by default: gated, needs `hf auth login` with access granted)
-    and always the small open SAM 2.1 fallback. Safe to re-run: cached files are not downloaded again."""
+    The RT-DETR fish detector (box tracking, the default) is copied from RFS
+    (Triggerfish Navigation/fish_in_the_wild/models/) to ~/.reeftrack/models/. Then the SAM models
+    for mask tracking: the configured one (SAM 3 by default: gated, needs `hf auth login` with access
+    granted) and always the small open SAM 2.1 fallback. Safe to re-run: nothing is fetched twice."""
     from huggingface_hub import snapshot_download
 
     from reeftrack.config import load_config
+    from reeftrack.tracking.detector import find_weights
 
     tc = load_config(config).tracking
+    try:
+        typer.echo(f"rtdetr (box tracking): ready ({find_weights(tc.detector)})")
+    except FileNotFoundError as e:
+        typer.echo(f"rtdetr (box tracking): NOT FOUND\n{e}")
     wanted = [tc.backend] + (["sam2"] if tc.backend != "sam2" else [])
     ok = []
     for name in wanted:
@@ -278,6 +285,30 @@ def reid_aquarium(
         raise typer.BadParameter(str(e)) from e
 
 
+@app.command("reid-wild-jasmin")
+def reid_wild_jasmin(
+    tracker: Annotated[Path, typer.Argument(help="Annotations tracker (.xlsx/.csv).")],
+    out: Annotated[Path, typer.Option(help="Dataset folder to write (built locally, then copied to JASMIN).")],
+    n: int = typer.Option(100, help="Target images per fish (more unobstructed stretches are used to reach it)."),
+    min_n: int = typer.Option(90, help="Fish with fewer usable images than this are left out."),
+    old_export: Annotated[Path | None, typer.Option(help="The earlier reid-export folder: its saved detector "
+                                                         "scores are reused.")] = None,
+    cache: Annotated[Path | None, typer.Option(help="Detector-score cache (default: next to --out).")] = None,
+    fish: Annotated[list[int] | None, typer.Option(help="Only this tracker fish ID (repeatable; for testing).")] = None,
+    jasmin_root: str = typer.Option("/gws/ssde/j25b/iecdt/tyankov/triggerfish-id/data",
+                                    help="Folder the dataset will live in on JASMIN (for labels.csv paths)."),
+    device: str = typer.Option("auto", help="auto | mps | cuda | cpu"),
+) -> None:
+    """Wild re-ID crops (from the 4K originals) in the aquarium datasets' JASMIN layout."""
+    from reeftrack.reid.wild_jasmin import WildJasminSettings, export
+
+    s = WildJasminSettings(n_per_fish=n, min_per_fish=min_n, device=device, jasmin_root=jasmin_root)
+    try:
+        export(tracker, out, s, cache, old_export, fish=fish, log=typer.echo)
+    except (ValueError, FileNotFoundError) as e:
+        raise typer.BadParameter(str(e)) from e
+
+
 @app.command()
 def gui(run_dir: Annotated[Path | None, typer.Argument()] = None, config: ConfigOpt = None,
         behaviour_only: bool = typer.Option(False, "--behaviour-only",
@@ -419,12 +450,17 @@ def render_compare_cmd(
 
 @app.command()
 def view(run_dir: Path, native: bool = typer.Option(False, help="Open3D window instead of the browser."),
-         recon: str = typer.Option("recon", help="recon (mono) | recon_stereo")) -> None:
+         recon: str = typer.Option("recon", help="recon (mono) | recon_stereo"),
+         rebuild: bool = typer.Option(False, help="Re-draw the scene from the saved trajectory first "
+                                                  "(after a viewer update; no fusion re-run).")) -> None:
     """Open the 3D scene (reef + fish trajectory)."""
-    from reeftrack.fusion.viewer import open_scene
+    from reeftrack.fusion.viewer import open_scene, rebuild_scene
     from reeftrack.io.run import Run
 
-    open_scene(Run.open(run_dir, recon), native=native)
+    run = Run.open(run_dir, recon)
+    if rebuild:
+        rebuild_scene(run)
+    open_scene(run, native=native)
 
 
 if __name__ == "__main__":

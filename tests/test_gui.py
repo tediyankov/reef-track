@@ -62,9 +62,14 @@ def test_gui_click_track_undo(tmp_path, occlusion_video, monkeypatch):
 
     qapp = QApplication.instance() or QApplication([])
     win = gui_app.MainWindow()
+    from PySide6.QtCore import QSettings
+
+    win.settings = QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)  # not the real user settings
+    win.settings.setValue("tracker_mode", "sam")  # this test is about SAM masks (the box tracker: below)
     win.open_run(run.root)
     win.worker.wait(5000)
     qapp.processEvents()
+    assert win.session.mode == "sam" and win.fast.isVisibleTo(win)
 
     win.goto(5)
     win._on_click(20 + 2.5 * 5, 60, Qt.MouseButton.LeftButton)
@@ -467,8 +472,12 @@ def test_gui_library_mask_tracking_saved_per_annotator(tmp_path, monkeypatch):
     LibrarySettings(video_root="", compressed_root="", annotations_root=str(local)).save()
 
     monkeypatch.setattr("reeftrack.devices.tracking_available", lambda: True)
-    # the synthetic clip is plain grey: 'track' the whole frame
+    # the synthetic clip is plain grey: 'track' the whole frame (the default box tracker: a whole-frame box)
     monkeypatch.setattr(session_mod, "load_backend", lambda tc, device: FakeBackend((128, 128, 128), tol=255))
+    from reeftrack.tracking.detector import BoxTracker
+
+    whole = lambda f, c: (np.array([[0.0, 0.0, f.shape[1], f.shape[0]]]), np.array([0.9]))  # noqa: E731
+    monkeypatch.setattr(session_mod, "load_box_tracker", lambda tc, device: BoxTracker(whole, tc.detector))
     qapp = QApplication.instance() or QApplication([])
     win = gui_app.MainWindow(library=True)
     from PySide6.QtCore import QSettings
@@ -489,6 +498,7 @@ def test_gui_library_mask_tracking_saved_per_annotator(tmp_path, monkeypatch):
     qapp.processEvents()
     folder = win.run.root / "tracking_rosie"
     assert win.session.tracklet.segments and (folder / "tracklet.json").exists()
+    assert win.session.tracklet.segments[0].tracker == "rtdetr"
     assert (folder / "masks.npz").exists() and (folder / "tracklet.csv").exists()
     assert not (win.run.root / "tracking").exists()
     assert win.n == 30 and tuple(win.session.tracklet.shape) == (240, 320)  # compressed copy's size
@@ -584,3 +594,84 @@ def test_worker_threads_get_a_large_stack():
     assert w.wait(10_000)
     qapp.processEvents()
     assert got and np.isfinite(got[0])  # ran to completion
+
+
+@pytest.mark.gui
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg needed")
+def test_gui_box_tracking_and_box_editing(tmp_path, occlusion_video, monkeypatch):
+    """Default tracker = RT-DETR boxes: click -> box preview -> track; V edits the box (or draws one)."""
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    import cv2
+    from PySide6.QtCore import QSettings, Qt
+    from PySide6.QtWidgets import QApplication
+
+    from reeftrack.config import load_config
+    from reeftrack.gui import app as gui_app
+    from reeftrack.io.run import prepare_run
+    from reeftrack.tracking import session as session_mod
+    from reeftrack.tracking.detector import BoxTracker
+    from tests.test_detector import colour_detector
+
+    src = tmp_path / "clip.mp4"
+    vw = cv2.VideoWriter(str(src), cv2.VideoWriter_fourcc(*"mp4v"), 30, (160, 120))
+    for fr in occlusion_video:
+        vw.write(cv2.cvtColor(fr, cv2.COLOR_RGB2BGR))
+    vw.release()
+    cfg = load_config({"paths": {"data_root": str(tmp_path / "runs")}, "video": {"proxy_height": 120, "crf": 0}})
+    run = prepare_run(src, cfg=cfg, name="t", log=lambda *_: None)
+    det = colour_detector(colours=((255, 0, 0),))
+    monkeypatch.setattr(session_mod, "load_box_tracker", lambda tc, device: BoxTracker(det, tc.detector))
+    from reeftrack.tracking.backends import FakeBackend
+
+    monkeypatch.setattr(session_mod, "load_backend", lambda tc, device: FakeBackend(tol=60))
+
+    qapp = QApplication.instance() or QApplication([])
+    win = gui_app.MainWindow()
+    win.settings = QSettings(str(tmp_path / "gui.ini"), QSettings.Format.IniFormat)
+    win.open_run(run.root)
+    win.worker.wait(5000)
+    qapp.processEvents()
+    assert win.session.mode == "box" and win.mode_box.currentData() == "box"
+    assert not win.fast.isVisibleTo(win)  # SAM-only option hidden
+    assert "Edit box" in win.btn_edit.text()
+
+    win.goto(5)
+    win._on_click(20 + 2.5 * 5, 60, Qt.MouseButton.LeftButton)
+    win.worker.wait(5000)
+    qapp.processEvents()
+    assert win.pending is not None
+    win.commit_click()
+    win.worker.wait(10000)
+    qapp.processEvents()
+    tr = win.session.tracklet
+    assert len(tr.segments) == 1 and tr.segments[0].tracker == "rtdetr" and tr.segments[0].end == 19
+
+    win.goto(10)  # V: the box becomes editable; a dragged corner keeps it a box; Enter re-tracks from it
+    win.toggle_edit()
+    assert win.edit["box"] and len(win.edit["poly"]) == 4
+    x = 20 + 2.5 * 10
+    win._on_polygon_edited([list(win._to_display(*q)) for q in ([x - 10, 50], [x + 10, 50], [x + 10, 70], [x - 9, 71])])
+    xs = sorted({round(q[0], 1) for q in win.edit["poly"]})
+    assert len(win.edit["poly"]) == 4 and xs == [round(x - 10, 1), round(x + 10, 1)]
+    win.commit_click()
+    win.worker.wait(10000)
+    qapp.processEvents()
+    seg = win.session.tracklet.segments[-1]
+    assert seg.prompt_frame == 10 and seg.prompt_polygon and win.session.tracklet.owner(12) == seg.segment_id
+
+    win.goto(35)  # untracked frame: V, then drag a box around the fish by hand
+    win.toggle_edit()
+    assert win.edit["box"] and win.edit["poly"] == []
+    x = 20 + 2.5 * 35
+    (a, b), (c, d) = win._to_display(x - 9, 51), win._to_display(x + 9, 69)
+    win._on_box(a, b, c, d)
+    assert win.zoom is None and len(win.edit["poly"]) == 4  # the drag drew the box, it did not zoom
+    win.commit_click()
+    win.worker.wait(10000)
+    qapp.processEvents()
+    assert win.session.tracklet.owner(35) is not None and win.session.tracklet.owner(30) is not None
+
+    win.mode_box.setCurrentIndex(win.mode_box.findData("sam"))  # the picker switches trackers (remembered)
+    win.worker.wait(5000)
+    assert win.session.mode == "sam" and win.settings.value("tracker_mode") == "sam"
+    win.close()

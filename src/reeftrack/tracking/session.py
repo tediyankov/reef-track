@@ -33,6 +33,12 @@ are pasted back into full-frame coordinates, so the tracklet looks the same eith
 
 `enhance` (e.g. "clahe", see `reeftrack.enhance`) gives SAM an enhanced image (after the
 crop, if any); appearance checks still use the original colours.
+
+Two trackers (`mode`): "box" (default) follows the RT-DETR triggerfish detector's boxes
+(`reeftrack.tracking.detector`, fast; a box is stored as a filled rectangle mask, so everything
+downstream is unchanged), "sam" segments with SAM (slow, exact outline). Each segment records
+which one made it (`Segment.tracker`). The detector always sees the whole, unenhanced frame,
+and short misses inside a box segment are filled by interpolating the boxes on either side.
 """
 
 from __future__ import annotations
@@ -46,6 +52,7 @@ import numpy as np
 
 from reeftrack.tracking.appearance import AppearanceModel, colour_signature
 from reeftrack.tracking.backends import TrackerBackend, load_backend
+from reeftrack.tracking.detector import box_mask, load_box_tracker, mask_box
 from reeftrack.tracking.masks import area, bbox, between, centroid, largest_component
 from reeftrack.tracking.polygon import Polygon, polygon_to_mask
 from reeftrack.tracking.quality import FrameSignals, LossDetector, Verdict
@@ -80,14 +87,18 @@ class TrackingSession:
         backend: TrackerBackend | None = None,
         backend_factory: Callable[[], TrackerBackend] | None = None,
         run=None,
+        box_factory: Callable[[], TrackerBackend] | None = None,
+        mode: str | None = None,
     ):
         self.frames = _Frames(frames)
         self.tc = tracking_cfg
         first = self.frames[0]
         self.shape = first.shape[:2]
         self.tracklet = tracklet or Tracklet(shape=self.shape)
-        self._backend = backend
-        self._factory = backend_factory
+        # "box" (RT-DETR) | "sam". Without a box tracker to load (tests, scripts given a SAM backend): "sam"
+        self.mode = mode or (getattr(tracking_cfg, "mode", "sam") if box_factory is not None else "sam")
+        self._backends: dict[str, TrackerBackend] = {self.mode: backend} if backend is not None else {}
+        self._factories = {"sam": backend_factory, "box": box_factory}
         self.run = run
         self._history: list[tuple] = []  # tracklet states before each edit, for undo()
         self.edited = False  # changed since opened (worth saving even if the tracklet is now empty)
@@ -102,18 +113,26 @@ class TrackingSession:
         reader = frames if frames is not None else FrameReader(run.proxy)
         tracklet = None if fresh else load_for_run(run)[0]
         device = resolve_device(cfg.tracking.device)
-        sess = cls(reader, cfg.tracking, tracklet, backend_factory=lambda: load_backend(cfg.tracking, device), run=run)
+        sess = cls(reader, cfg.tracking, tracklet, backend_factory=lambda: load_backend(cfg.tracking, device), run=run,
+                   box_factory=lambda: load_box_tracker(cfg.tracking, device))
         sess.tracklet.meta.update({"config_digest": cfg.digest(), "device": device})
         return sess
 
     @property
     def backend(self) -> TrackerBackend:
-        if self._backend is None:
-            if self._factory is None:
-                raise RuntimeError("no backend configured")
-            self._backend = self._factory()
-            self.tracklet.meta["backend"] = self._backend.name
-        return self._backend
+        """The tracker for the current `mode`, loaded the first time it is used."""
+        if self.mode not in self._backends:
+            factory = self._factories.get(self.mode)
+            if factory is None:
+                raise RuntimeError(f"no {self.mode} tracker configured")
+            self._backends[self.mode] = factory()
+        b = self._backends[self.mode]
+        self.tracklet.meta["backend"] = b.name
+        return b
+
+    @property
+    def _boxes(self) -> bool:
+        return bool(getattr(self.backend, "full_frame_only", False))
 
     @property
     def n_frames(self) -> int:
@@ -138,6 +157,8 @@ class TrackingSession:
     def preview(self, frame_idx: int, xy: tuple[float, float], roi: Rect | None = None,
                 enhance: str | None = None) -> np.ndarray:
         """Mask for a click on one frame (no tracking) - lets the user check before committing."""
+        if self._boxes:  # the detector sees the whole, unenhanced frame
+            roi = enhance = None
         img = self._view(enhance)(self.frames[frame_idx], roi)
         if roi is None:
             return largest_component(self.backend.preview(img, [xy]).mask)
@@ -159,11 +180,15 @@ class TrackingSession:
         """`preview_mask`: the full-frame mask the user saw and confirmed for this click. If SAM's
         restart from the click comes back empty (SAM 3 on a small zoom window can), tracking
         starts from that mask instead of failing."""
+        backend = self.backend  # load it before touching the tracklet (loading can fail)
+        if self._boxes:
+            roi = enhance = None
         self._checkpoint(f"tracking from frame {frame_idx}")
         self._make_room(frame_idx)
         seg = Segment(self.tracklet.next_segment_id(), frame_idx, (float(xy[0]), float(xy[1])), frame_idx, frame_idx,
                       roi=[int(v) for v in roi[2:]] if roi else None, enhance=enhance,
-                      prompt_polygon=[[float(x), float(y)] for x, y in polygon] if polygon else None)
+                      prompt_polygon=[[float(x), float(y)] for x, y in polygon] if polygon else None,
+                      tracker=backend.name)
         self.tracklet.segments.append(seg)
         try:
             seg.end_reason = self._propagate(seg, +1, callback, should_stop, progress, roi, enhance, preview_mask)
@@ -303,8 +328,10 @@ class TrackingSession:
         frame = self.frames[start]
         view = self._view(enhance)
 
+        boxes = self._boxes
+
         def segment(res, rect):  # backend output -> full-frame mask
-            m = largest_component(res.mask)
+            m = res.mask if boxes else largest_component(res.mask)  # a box is one piece already
             return m if rect is None else paste(m, rect, self.shape)
 
         rect = roi
@@ -331,6 +358,8 @@ class TrackingSession:
         sig0 = colour_signature(frame, mask)
         appearance = AppearanceModel(sig0)
         detector = LossDetector.from_config(self.tc)
+        if self._boxes:  # detector misses are short and filled in afterwards: allow a longer run of them
+            detector.patience = int(getattr(getattr(self.tc, "detector", None), "patience", detector.patience))
         s0 = self._signals(mask, res.presence_logit, 1.0)
         detector.initialise(s0)
         if direction > 0:
@@ -345,7 +374,8 @@ class TrackingSession:
             total = (self.n_frames - 1 - start) if direction > 0 else start
             bar = tqdm(total=total, desc="forward" if direction > 0 else "backward", unit="fr")
 
-        step = max(1, int(getattr(self.tc, "frame_step", 1)))
+        step = 1 if self._boxes else max(1, int(getattr(self.tc, "frame_step", 1)))
+        fill = bool(getattr(self.backend, "fills_gaps", False))
         if step > 1:
             self.tracklet.meta.setdefault("frame_step", {})[str(seg.segment_id)] = step
         f, cur_step = start, step
@@ -378,6 +408,16 @@ class TrackingSession:
                         self._record(seg, g, m, sg)
                         if callback:
                             callback(g, m, Verdict(ok=True, flags=[]))
+                elif fill and abs(f - last_f) > 1:  # box tracker: a short miss, now found again
+                    b0, b1 = mask_box(last_mask), mask_box(mask)
+                    for g in range(last_f + direction, f, direction):
+                        t = (g - last_f) / (f - last_f)
+                        m = box_mask((1 - t) * b0 + t * b1, self.shape)
+                        sg = self._signals(m, min(last_s.presence_logit, s.presence_logit),
+                                           min(last_s.appearance_sim, s.appearance_sim))
+                        self._record(seg, g, m, sg)
+                        if callback:
+                            callback(g, m, Verdict(ok=True, flags=["filled"]))
                 self._record(seg, f, mask, s)
                 appearance.update(sig)
                 last_f, last_mask, last_s = f, mask, s

@@ -35,6 +35,10 @@ class VideoView(QGraphicsView):
     Mask editing (`set_polygon`): the outline's vertices are drawn as handles of a fixed screen
     size; drag one to move it, right-click it to delete it. Other clicks still go out through
     `clicked` (the window adds a vertex there). Every finished edit emits `polygon_edited`.
+
+    Box editing (`set_polygon(corners, box=True)`): the box stays a rectangle. Eight handles
+    (corners and edge middles) resize it, dragging inside it moves it; `polygon_edited` sends its
+    four corners. With no box yet, a drag draws one (`box_drawn`, the window takes it as the box).
     """
 
     clicked = Signal(float, float, object)  # x, y, Qt.MouseButton
@@ -73,18 +77,51 @@ class VideoView(QGraphicsView):
         self._poly_item.setVisible(False)
         self.scene().addItem(self._poly_item)
         self._handles: list[QGraphicsEllipseItem] = []
-        self._drag: int | None = None  # index of the handle being dragged
+        self._drag: int | str | None = None  # index of the handle being dragged ("move": the whole box)
+        self._box: list[float] | None = None  # box editing: [x0, y0, x1, y1] scene coords
+        self._move_from: tuple | None = None  # (press point, box) when moving the whole box
 
     # ---- mask editing ----------------------------------------------------------
     @property
     def editing(self) -> bool:
         return self._poly is not None
 
-    def set_polygon(self, pts) -> None:
-        """Show `pts` ([[x, y], ...] image pixels) as an editable outline; None ends editing."""
+    def set_polygon(self, pts, box: bool = False) -> None:
+        """Show `pts` ([[x, y], ...] image pixels) as an editable outline; None ends editing.
+        box=True: `pts` are a box's corners (any order) or [] for no box yet; it is edited as a box."""
+        self._box = None
+        if pts is not None and box:
+            self._box = ([min(p[0] for p in pts), min(p[1] for p in pts), max(p[0] for p in pts),
+                          max(p[1] for p in pts)] if len(pts) else None)
+            pts = self._corners()
         self._poly = None if pts is None else [QPointF(float(x), float(y)) for x, y in pts]
+        self._boxmode = box and pts is not None
         self._drag = None
         self._redraw_polygon()
+
+    @property
+    def box_editing(self) -> bool:
+        return self._poly is not None and getattr(self, "_boxmode", False)
+
+    def _corners(self) -> list[list[float]]:
+        if self._box is None:
+            return []
+        x0, y0, x1, y1 = self._box
+        return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+
+    def _handle_points(self) -> list[QPointF]:
+        if not self.box_editing:
+            return list(self._poly or [])
+        if self._box is None:
+            return []
+        x0, y0, x1, y1 = self._box
+        xm, ym = (x0 + x1) / 2, (y0 + y1) / 2
+        # clockwise from the top-left corner: corners at even indices, edge middles at odd ones
+        return [QPointF(*p) for p in ((x0, y0), (xm, y0), (x1, y0), (x1, ym), (x1, y1), (xm, y1), (x0, y1), (x0, ym))]
+
+    # which box sides each handle moves: (left, top, right, bottom)
+    _SIDES = [(1, 1, 0, 0), (0, 1, 0, 0), (0, 1, 1, 0), (0, 0, 1, 0), (0, 0, 1, 1), (0, 0, 0, 1), (1, 0, 0, 1),
+              (1, 0, 0, 0)]
 
     def polygon(self) -> list[list[float]]:
         return [[p.x(), p.y()] for p in self._poly or []]
@@ -99,7 +136,7 @@ class VideoView(QGraphicsView):
         self._poly_item.setPolygon(QPolygonF(self._poly))
         self._poly_item.setVisible(True)
         r = self.HANDLE_PX
-        for i, p in enumerate(self._poly):
+        for i, p in enumerate(self._handle_points()):
             h = QGraphicsEllipseItem(-r, -r, 2 * r, 2 * r)
             h.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)  # same size at any zoom
             h.setPen(QPen(QColor(10, 18, 24), 1.5))
@@ -111,7 +148,7 @@ class VideoView(QGraphicsView):
 
     def _handle_at(self, screen_pos) -> int | None:
         best, best_d = None, float(self.HIT_PX)
-        for i, p in enumerate(self._poly or []):
+        for i, p in enumerate(self._handle_points()):
             d = self.mapFromScene(p) - screen_pos.toPoint()
             dist = (d.x() ** 2 + d.y() ** 2) ** 0.5
             if dist <= best_d:
@@ -140,6 +177,16 @@ class VideoView(QGraphicsView):
 
     def mousePressEvent(self, e):  # noqa: N802
         p = self.mapToScene(e.position().toPoint())
+        if self.box_editing and e.button() == Qt.MouseButton.LeftButton and self._box is not None:
+            i = self._handle_at(e.position())
+            x0, y0, x1, y1 = self._box
+            if i is not None or (x0 <= p.x() <= x1 and y0 <= p.y() <= y1):  # resize, or move the whole box
+                self._drag = i if i is not None else "move"
+                self._move_from = (p, list(self._box))
+                self._redraw_polygon()
+                return
+        if self.box_editing and e.button() == Qt.MouseButton.RightButton:
+            return  # a box's handles can't be deleted
         if self.editing:
             i = self._handle_at(e.position())
             if i is not None and e.button() == Qt.MouseButton.LeftButton:  # grab a vertex
@@ -159,6 +206,31 @@ class VideoView(QGraphicsView):
             self.clicked.emit(p.x(), p.y(), e.button())
 
     def mouseMoveEvent(self, e):  # noqa: N802
+        if self._drag is not None and self.box_editing:
+            q = self._clamp(self.mapToScene(e.position().toPoint()))
+            p0, b0 = self._move_from
+            if self._drag == "move":
+                pm = self._item.pixmap()
+                dx = min(max(q.x() - p0.x(), -b0[0]), pm.width() - 1.0 - b0[2])
+                dy = min(max(q.y() - p0.y(), -b0[1]), pm.height() - 1.0 - b0[3])
+                self._box = [b0[0] + dx, b0[1] + dy, b0[2] + dx, b0[3] + dy]
+            else:
+                left, top, right, bottom = self._SIDES[self._drag]
+                b = list(b0)
+                if left:
+                    b[0] = q.x()
+                if top:
+                    b[1] = q.y()
+                if right:
+                    b[2] = q.x()
+                if bottom:
+                    b[3] = q.y()
+                self._box = b
+            self._poly = [QPointF(x, y) for x, y in self._corners()]
+            self._poly_item.setPolygon(QPolygonF(self._poly))
+            for h, hp in zip(self._handles, self._handle_points()):
+                h.setPos(hp)
+            return
         if self._drag is not None:
             q = self._clamp(self.mapToScene(e.position().toPoint()))
             self._poly[self._drag] = q
@@ -174,6 +246,14 @@ class VideoView(QGraphicsView):
             self._band.setVisible(True)
 
     def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._drag is not None and self.box_editing:
+            x0, y0, x1, y1 = self._box
+            self._box = [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]  # dragged past the other side
+            self._poly = [QPointF(x, y) for x, y in self._corners()]
+            self._drag = None
+            self._redraw_polygon()
+            self.polygon_edited.emit(self.polygon())
+            return
         if self._drag is not None:
             self._drag = None
             self._redraw_polygon()
